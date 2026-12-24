@@ -47,6 +47,7 @@ button.sec{background:transparent;color:var(--ac);border:1px solid var(--ac);mar
 <div class="opt"><input id="hrt" type="checkbox" checked><label for="hrt">മുകളിൽ വലത്: qpmarker_bot</label></div>
 <div class="opt"><input id="ftr" type="checkbox" checked><label for="ftr">താഴെ: PDF download banner</label></div>
 <div class="opt"><input id="ttl" type="checkbox" checked><label for="ttl">ആദ്യ പേജിലെ title</label></div>
+<label class="pick">Text size % (100 = ഏറ്റവും വലുത്)<input id="ts" type="number" min="50" max="100" value="100" style="width:80px;font:inherit;padding:8px"></label>
 <div class="opt"><input id="wm" type="checkbox"><label for="wm">Center watermark (malayalamdailyquiz)</label></div>
 <div class="opt"><input id="lg" type="checkbox" checked><label for="lg">Join us on Telegram (ഒഴിഞ്ഞ സ്ഥലത്ത്)</label></div>
 <details><summary>സ്വന്തം ചിത്രങ്ങൾ ഉപയോഗിക്കാൻ (optional)</summary>
@@ -148,7 +149,9 @@ async function analysePage(pdf,n){
   var iw=w+1,I=new Int32Array(iw*(h+1));
   for(var y2=0;y2<h;y2++){var row=0;for(var x2=0;x2<w;x2++){row+=ink[y2*w+x2];I[(y2+1)*iw+x2+1]=I[y2*iw+x2+1]+row;}}
   page.cleanup();
-  return {i:n-1,pw:pw,ph:ph,x0:mn/S-6,x1:(mx+1)/S+6,t:top,b:bot,I:I,w:w,h:h};
+  var cand=content.filter(function(L){return /^\d{1,3}\./.test(L.txt)&&L.x0<pw*0.2}),lx=Math.min.apply(null,cand.map(function(L){return L.x0}));
+  var qs=cand.filter(function(L){return L.x0<=lx+8}).map(function(L){return L.top-3});
+  return {qs:qs,i:n-1,pw:pw,ph:ph,x0:mn/S-6,x1:(mx+1)/S+6,t:top,b:bot,I:I,w:w,h:h};
 }
 
 /* ---------- watermark picture (drawn in canvas) ---------- */
@@ -193,25 +196,54 @@ async function keyTitle(pdf){
 }
 
 /* ---------- logo spot ---------- */
-function findLogo(P,pl){
-  var best=null,k=pl.k;
-  function ink(X0,X1,Y0,Y1){ /* output-space rect -> ink count in source render */
-    var c0=((X0-pl.dx)/k+P.x0)*S,c1=((X1-pl.dx)/k+P.x0)*S;
-    var r0=(P.b-(Y1-pl.y0)/k)*S,r1=(P.b-(Y0-pl.y0)/k)*S;
-    c0=Math.max(0,Math.floor(c0));r0=Math.max(0,Math.floor(r0));c1=Math.min(P.w,Math.ceil(c1));r1=Math.min(P.h,Math.ceil(r1));
-    if(c1<=c0||r1<=r0)return 0;
-    var iw=P.w+1,I=P.I;return I[r1*iw+c1]-I[r0*iw+c1]-I[r1*iw+c0]+I[r0*iw+c0];
+function findLogo(O){
+  var best=null;
+  function ink(X0,X1,Y0,Y1){
+    var sum=0;
+    O.segs.forEach(function(g){var P=g.P,k=g.k,
+      a0=Math.max(X0,g.x),a1=Math.min(X1,g.x+(P.x1-P.x0)*k),b0=Math.max(Y0,g.y),b1=Math.min(Y1,g.y+(g.b-g.t)*k);
+      if(a1<=a0||b1<=b0)return;
+      var c0=Math.max(0,Math.floor(((a0-g.x)/k+P.x0)*S)),c1=Math.min(P.w,Math.ceil(((a1-g.x)/k+P.x0)*S)),
+          r0=Math.max(0,Math.floor((g.b-(b1-g.y)/k)*S)),r1=Math.min(P.h,Math.ceil((g.b-(b0-g.y)/k)*S));
+      if(c1<=c0||r1<=r0)return;
+      var iw=P.w+1,I=P.I;sum+=I[r1*iw+c1]-I[r0*iw+c1]-I[r1*iw+c0]+I[r0*iw+c0];});
+    return sum;
   }
-  for(var right=W*0.92;right>W*0.88;right-=2){
+  for(var right=W*0.95;right>W*0.89;right-=2){
     var x=right-LW;
-    for(var y=BY+BH+10;y<H-LH-20-P.top;y+=2){
+    for(var y=BY+BH+10;y<H-LH-10-O.top;y+=2){
       if(ink(x-PAD,right+PAD,y-PAD,y+LH+PAD)===0){
-        var sc=Math.abs(y+LH/2-H*0.36)+Math.abs(right-W*0.905)*2;
+        var sc=Math.abs(y+LH/2-H*0.36)+Math.abs(right-W*0.93)*2;
         if(!best||sc<best[0])best=[sc,x,y];
       }
     }
   }
   return best?{x:best[1],y:best[2]}:null;
+}
+
+/* ---------- fixed text size: stack questions, new page when full ---------- */
+function layout(src,hd){
+  var maxW=Math.max.apply(null,src.map(function(P){return P.x1-P.x0}));
+  var pct=Math.min(100,Math.max(50,parseFloat($("ts").value)||100))/100;
+  var K=W*0.96/maxW*pct,GAP=8,floor=BY+BH+6,outp=[],O=null,cur=0;
+  src.forEach(function(P){
+    var starts=[P.t].concat(P.qs.slice(1));
+    starts.forEach(function(t,i){
+      var b=i+1<starts.length?starts[i+1]-1:P.b,iw=P.w+1;
+      /* drop blank space under the question */
+      var r=Math.min(P.h,Math.ceil(b*S)),r0=Math.floor(t*S);
+      while(r>r0+1&&P.I[r*iw+P.w]-P.I[(r-1)*iw+P.w]===0)r--;
+      b=Math.min(b,r/S+3);
+      var k=K,h=(b-t)*k;
+      if(!O||cur-h<floor){
+        O={segs:[],top:HH+(outp.length===0&&hd?hd.h+8:0)};outp.push(O);cur=H-O.top-6;
+        if(cur-h<floor){k=(cur-floor)/(b-t);h=(b-t)*k;}
+      }
+      O.segs.push({P:P,t:t,b:b,k:k,x:(W-maxW*k)/2,y:cur-h});
+      cur-=h+GAP;
+    });
+  });
+  return outp;
 }
 
 /* ---------- main ---------- */
@@ -233,14 +265,7 @@ goEl.addEventListener("click",async function(){
     if(!on("ttl")){hd=null;kt=null;}
     if(!on("ftr"))BH=0;
     HH=(on("hlf")||on("hrt"))?511*RHH:0;
-    var cs=pages.map(function(p){return (p.x0+p.x1)/2}).sort(function(a,b){return a-b;});
-    var cxm=cs[Math.floor(cs.length/2)],floor=BY+BH;
-    pages.forEach(function(P,n){
-      var TOP=HH+(n===0&&hd?hd.h+8:0);P.top=TOP;
-      var half=Math.max(cxm-P.x0,P.x1-cxm),hh=P.b-P.t;
-      var k=Math.min(0.84*612/P.pw,(W*0.46)/half,(H-floor-TOP-24)/hh);
-      P.k=k;P.dx=W/2-cxm*k+P.x0*k;P.y0=floor+(H-floor-TOP-hh*k)/2;
-    });
+    var sheets=layout(pages,hd);
     say("Output ഉണ്ടാക്കുന്നു...");prog(0.55);await tick();
     var PL=PDFLib,out=await PL.PDFDocument.create(),src=await PL.PDFDocument.load(srcBytes,{ignoreEncryption:true});
     var banImg=await out.embedPng(cb?cb.bytes:bytesOf(BAN)),tgImg=await out.embedPng(ct?ct.bytes:bytesOf(TG)),wmImg=null,wmAr=0;
@@ -252,9 +277,8 @@ goEl.addEventListener("click",async function(){
     if(kt){var kp=src.getPage(kt.i),km=kp.getMediaBox();hdImg=await out.embedPage(kp,{left:km.x+kt.left,bottom:km.y+kt.bottom,right:km.x+kt.right,top:km.y+kt.top});}
     else if(hd)hdImg=await out.embedPng(hd.bytes);
     var useLogo=$("lg").checked,logoCount=0,th=TILT*Math.PI/180;
-    for(var q=0;q<pages.length;q++){
-      var P=pages[q],sp=src.getPage(P.i),mb=sp.getMediaBox();
-      var emb=await out.embedPage(sp,{left:mb.x+P.x0,bottom:mb.y+P.ph-P.b,right:mb.x+P.x1,top:mb.y+P.ph-P.t});
+    for(var q=0;q<sheets.length;q++){
+      var O=sheets[q];
       var pg=out.addPage([W,H]);
       if(HH){pg.drawImage(hsImg,{x:0,y:H-HH,width:W,height:HH});
         if(!on("hlf"))pg.drawRectangle({x:0,y:H-HH,width:W/2,height:HH,color:PL.rgb(1,1,1)});
@@ -265,15 +289,18 @@ goEl.addEventListener("click",async function(){
         var ox=W/2-((ww/2)*Math.cos(th)-(wh/2)*Math.sin(th)),oy=H/2-((ww/2)*Math.sin(th)+(wh/2)*Math.cos(th));
         pg.drawImage(wmImg,{x:ox,y:oy,width:ww,height:wh,rotate:PL.degrees(TILT),opacity:0.2});
       }
-      pg.drawPage(emb,{x:P.dx,y:P.y0,xScale:P.k,yScale:P.k});
+      for(var m=0;m<O.segs.length;m++){
+        var g=O.segs[m],P=g.P,sp=src.getPage(P.i),mb=sp.getMediaBox();
+        var emb=await out.embedPage(sp,{left:mb.x+P.x0,bottom:mb.y+P.ph-g.b,right:mb.x+P.x1,top:mb.y+P.ph-g.t});
+        pg.drawPage(emb,{x:g.x,y:g.y,xScale:g.k,yScale:g.k});
+      }
       if(on("ftr"))pg.drawImage(banImg,{x:(W-BW)/2,y:BY,width:BW,height:BH});
-      if(useLogo){var w0=LW,h0=LH,spot=null,z=[1,.8,.62];for(var zi=0;zi<3&&!spot;zi++){LW=w0*z[zi];LH=h0*z[zi];spot=findLogo(P,{k:P.k,dx:P.dx,y0:P.y0});}
+      if(useLogo){var w0=LW,h0=LH,spot=null,z=[1,.8,.62];for(var zi=0;zi<3&&!spot;zi++){LW=w0*z[zi];LH=h0*z[zi];spot=findLogo(O);}
         if(spot){pg.drawImage(tgImg,{x:spot.x,y:spot.y,width:LW,height:LH});logoCount++;}LW=w0;LH=h0;}
-      P.I=null;
-      prog(0.55+0.4*(q+1)/pages.length);await tick();
+      prog(0.55+0.4*(q+1)/sheets.length);await tick();
     }
     outBytes=await out.save();
-    prog(1);say(pages.length+" pages തയ്യാർ"+(useLogo?" ("+logoCount+" പേജിൽ Telegram logo)":"")+". താഴെ നോക്കി ഉറപ്പാക്കുക.","ok");
+    prog(1);say(sheets.length+" pages തയ്യാർ"+(useLogo?" ("+logoCount+" പേജിൽ Telegram logo)":"")+". താഴെ നോക്കി ഉറപ്പാക്കുക.","ok");
     $("res").hidden=false;renderPreview();
   }catch(e){console.error(e);say("Error: "+(e&&e.message?e.message:e),"er");}
   goEl.disabled=false;
